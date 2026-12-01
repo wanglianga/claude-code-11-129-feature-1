@@ -10,21 +10,29 @@ const KIND_LABEL: Record<LogKind, { text: string; cls: string }> = {
   move: { text: '地址移动', cls: 'log-move' },
   unicast: { text: '单播', cls: 'log-unicast' },
   flood: { text: '洪泛', cls: 'log-flood' },
+  route: { text: '路由转发', cls: 'log-route' },
   'drop-budget': { text: '预算丢弃', cls: 'log-drop' },
   'drop-buffer': { text: '缓冲丢弃', cls: 'log-drop' },
   'drop-same-port': { text: '同口丢弃', cls: 'log-drop' },
   'drop-nolink': { text: '无链路丢弃', cls: 'log-drop' },
   'drop-input': { text: '断口丢弃', cls: 'log-drop' },
+  'drop-no-route': { text: '无路由丢弃', cls: 'log-drop' },
+  'drop-no-neighbor': { text: '缺邻居丢弃', cls: 'log-drop' },
+  'drop-ttl': { text: 'TTL耗尽', cls: 'log-drop' },
+  'drop-egress-down': { text: '出口断开丢弃', cls: 'log-drop' },
+  'drop-not-for-me': { text: '非本口忽略', cls: 'log-drop' },
+  'drop-not-ip': { text: '非IP丢弃', cls: 'log-drop' },
   age: { text: '老化', cls: 'log-age' },
   deliver: { text: '交付主机', cls: 'log-deliver' },
   'link-down': { text: '拔线', cls: 'log-link' },
   'link-up': { text: '重插', cls: 'log-link' },
 };
 
-const FILTERS: { id: LogKind | 'all' | 'drop'; label: string }[] = [
+const FILTERS: { id: LogKind | 'all' | 'drop' | 'route'; label: string }[] = [
   { id: 'all', label: '全部' },
   { id: 'send', label: '发送' },
   { id: 'flood', label: '洪泛/单播' },
+  { id: 'route', label: '路由' },
   { id: 'learn', label: '学习/老化' },
   { id: 'drop', label: '丢弃' },
   { id: 'deliver', label: '交付' },
@@ -37,7 +45,7 @@ export function LogPanel() {
   const hops = project.hops;
   const devices = project.devices;
   const tracked = useLab((s) => s.trackedFrameNo);
-  const [filter, setFilter] = useState<LogKind | 'all' | 'drop'>('all');
+  const [filter, setFilter] = useState<LogKind | 'all' | 'drop' | 'route'>('all');
   const { setTrackedFrame } = useLab.getState();
 
   const deviceName = (id?: string) => devices.find((d) => d.id === id)?.name ?? id ?? '';
@@ -47,6 +55,7 @@ export function LogPanel() {
     if (filter === 'all') return all;
     if (filter === 'drop') return all.filter((l) => l.kind.startsWith('drop'));
     if (filter === 'flood') return all.filter((l) => l.kind === 'flood' || l.kind === 'unicast');
+    if (filter === 'route') return all.filter((l) => l.kind === 'route');
     if (filter === 'learn') return all.filter((l) => l.kind === 'learn' || l.kind === 'move' || l.kind === 'age');
     return all.filter((l) => l.kind === filter);
     // 引擎原地修改数组，依赖长度而非数组引用
@@ -128,6 +137,8 @@ export function LogPanel() {
               <div className="hop-note">
                 入口 {h.inPort === null ? '—（主机发出）' : h.inPort}
                 {h.outPorts.length > 0 && <> → 出口 [{h.outPorts.join(', ')}]</>} · 副本 {h.copyId}
+                {h.outerDst && <> · 外层目的 {h.outerDst}</>}
+                {h.ttl !== undefined && <> · TTL {h.ttl}</>}
               </div>
               <div className="hop-note">{h.note}</div>
             </div>

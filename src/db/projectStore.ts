@@ -114,11 +114,13 @@ function migrate(raw: unknown): Project {
   p.inFlight ??= [];
   p.sentFrames ??= [];
   p.switchRuntime ??= {};
+  p.routerRuntime ??= {};
   p.hostRuntime ??= {};
   p.now ??= 0;
   p.nextFrameNo ??= 1;
   p.nextEventSeq ??= 1;
   p.nextCopyId ??= 1;
+  p.nextRouteSeq ??= 1;
   for (const h of Object.values(p.hostRuntime)) {
     h.received ??= [];
     h.linkBusyUntil ??= 0;
@@ -129,6 +131,26 @@ function migrate(raw: unknown): Project {
     s.portQueues ??= [];
     s.transmitting ??= [];
     s.bufferUsed ??= 0;
+  }
+  for (const r of Object.values(p.routerRuntime)) {
+    r.portQueues ??= [];
+    r.transmitting ??= [];
+    r.bufferUsed ??= 0;
+  }
+  // 设备内的新字段：主机 IPv4/邻居、路由器邻居与路由表
+  for (const d of p.devices) {
+    if (d.kind === 'host') {
+      d.neighbors ??= [];
+    } else if (d.kind === 'router') {
+      d.neighbors ??= [];
+      d.routes ??= [];
+      d.interfaces ??= Array.from({ length: d.portCount }, (_, port) => ({
+        port,
+        ip: '0.0.0.0',
+        prefixLen: 24,
+        mac: '06:00:00:00:00:00',
+      }));
+    }
   }
   return p as Project;
 }

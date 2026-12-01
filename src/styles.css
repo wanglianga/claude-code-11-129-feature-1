@@ -113,10 +113,12 @@ html, body, #root {
 .device-rect { stroke-width: 1.5; }
 .device-host { fill: #12326b; stroke: #3b82f6; }
 .device-switch { fill: #3b1f78; stroke: #8b5cf6; }
+.device-router { fill: #0f3b3b; stroke: #14b8a6; }
 .device-selected .device-rect { stroke: var(--primary); stroke-width: 3; }
 .device-name { fill: #f1f5f9; font-weight: 700; text-anchor: middle; font-size: 13px; pointer-events: none; }
 .device-sub { fill: #cbd5e1; font-size: 10.5px; text-anchor: middle; pointer-events: none; }
 .device-mac { fill: #93c5fd; font-size: 10px; text-anchor: middle; font-family: Consolas, monospace; pointer-events: none; }
+.device-ip { fill: #5eead4; font-size: 10px; text-anchor: middle; font-family: Consolas, monospace; pointer-events: none; }
 .port { fill: #334155; stroke: #94a3b8; stroke-width: 1.5; cursor: crosshair; }
 .port-free { fill: #1e293b; }
 .port-active { fill: var(--warn); stroke: #fff; }
@@ -165,6 +167,17 @@ html, body, #root {
 .empty { color: var(--text-dim); font-size: 11px; padding: 6px; text-align: center; }
 .overview-card { background: var(--bg-panel-2); border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
 
+/* 路由 / 邻居 / 探测 */
+.send-form { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 8px; margin-top: 4px; }
+.neighbor-editor { display: flex; flex-direction: column; gap: 6px; }
+.input-tiny { width: 84px; padding: 2px 4px; font-size: 11px; }
+.route-hit { background: #134e4a; }
+.probe-box { background: var(--bg-panel-2); border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.probe-lines { display: flex; flex-direction: column; gap: 2px; font-size: 11px; font-family: Consolas, monospace; }
+.probe-hit { color: #6ee7b7; }
+.probe-miss { color: #64748b; }
+.probe-result { color: var(--primary); margin-top: 4px; font-family: inherit; }
+
 /* ---------- 底部日志 / 逐跳 ---------- */
 .bottom-panel {
   height: 268px;
@@ -197,6 +210,7 @@ html, body, #root {
 .log-move { background: #713f12; color: #fde047; }
 .log-unicast { background: #1e3a8a; color: #bfdbfe; }
 .log-flood { background: #581c87; color: #e9d5ff; }
+.log-route { background: #0f766e; color: #99f6e4; }
 .log-drop { background: #7f1d1d; color: #fecaca; }
 .log-age { background: #44403c; color: #d6d3d1; }
 .log-deliver { background: #065f46; color: #a7f3d0; }

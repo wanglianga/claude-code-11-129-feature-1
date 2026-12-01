@@ -6,25 +6,40 @@ import {
   LinkConfig,
   LogEvent,
   LogKind,
+  NeighborEntry,
   Project,
   QueuedFrame,
+  RouterConfig,
+  RouterRuntime,
   SwitchConfig,
   SwitchRuntime,
 } from './types';
 import { isBroadcast, serializationMs, validateFrameInput } from './validation';
+import { lookupRoute, nextHopIpOf } from './routing';
+import { parseIpv4, sameSubnet } from './ip';
+
+/** 主机通过本机直连目标/默认网关邻居发帧时解析出的发送计划 */
+interface HostSendPlan {
+  /** 外层帧目的二层地址 */
+  outerDst: string;
+  /** 内层 IPv4 报文（可选） */
+  ip: Frame['ip'];
+  /** 供日志/逐跳记录的人类可读说明 */
+  note: string;
+}
 
 /**
- * 二层转发离散事件模拟引擎。
+ * 二层转发 + 教学路由器三层转发的离散事件模拟引擎。
  *
  * 同刻事件顺序（教学约定）：
  *   1. 发送完成（出口发送器释放）与学习项到期
  *   2. 到达事件，按 帧号 → 设备号 → 端口号 排序处理
  *   3. 启动可发送队列
  *
- * 队列模型（在实验说明中注明）：
+ * 队列模型（交换机）：
  *   - shared（共享 FIFO）：整台交换机一个队列、一个发送器，存在队头阻塞；
- *   - per-port（每出口 FIFO）：各出口独立队列、可并发发送；
- *     洪泛副本在入队前原子计入总缓冲，装不下则整帧丢弃。
+ *   - per-port（每出口 FIFO）：各出口独立队列、可并发发送。
+ *   路由器固定为每出口 FIFO。
  */
 export class Engine {
   constructor(public state: Project) {}
@@ -70,7 +85,7 @@ export class Engine {
     return ev;
   }
 
-  private hop(rec: Omit<HopRecord, 'at' | 'frameNo'> & { frameNo: number }): void {
+  private hop(rec: Omit<HopRecord, 'at'>): void {
     this.state.hops.push({ ...rec, at: this.state.now });
   }
 
@@ -78,12 +93,15 @@ export class Engine {
     return `c${this.state.nextCopyId++}`;
   }
 
-  /** 网络是否已无帧活动（队列、发送器、在途均空；学习项老化仍可有待处理时刻） */
+  /** 网络是否已无帧活动（队列、发送器、在途均空） */
   get isIdle(): boolean {
     if (this.state.inFlight.length > 0) return false;
-    for (const id of Object.keys(this.state.switchRuntime)) {
-      const rt = this.state.switchRuntime[id];
+    for (const rt of Object.values(this.state.switchRuntime)) {
       if (rt.sharedQueue.length > 0 || rt.portQueues.some((q) => q.length > 0)) return false;
+      if (rt.transmitting.some((t) => t !== null)) return false;
+    }
+    for (const rt of Object.values(this.state.routerRuntime)) {
+      if (rt.portQueues.some((q) => q.length > 0)) return false;
       if (rt.transmitting.some((t) => t !== null)) return false;
     }
     return true;
@@ -100,11 +118,18 @@ export class Engine {
       for (const tx of rt.transmitting) if (tx !== null) consider(tx.finishAt);
       for (const e of rt.table) consider(e.learnedAt + sw.agingMs);
     }
+    for (const router of this.state.devices.filter((d): d is RouterConfig => d.kind === 'router')) {
+      const rt = this.state.routerRuntime[router.id];
+      for (const tx of rt.transmitting) if (tx !== null) consider(tx.finishAt);
+    }
     for (const f of this.state.inFlight) consider(f.arriveAt);
     return t;
   }
 
-  /** 主机亲手发一帧（虚构教学帧，仅存在于内存） */
+  /**
+   * 主机发一帧二层帧（非 IPv4）。目的 MAC 必须已知或广播；
+   * 若主机配置了 IPv4，也可用 sendIpv4Probe 发带有报头的探测帧。
+   */
   sendFrame(
     hostId: string,
     dst: string,
@@ -119,10 +144,84 @@ export class Engine {
     if (!link) return { ok: false, error: '主机未接线或链路已断开，无法发送' };
 
     const frame: Frame = { frameNo: this.state.nextFrameNo++, ...checked.frame };
-    const peer = this.peerOf(link, hostId, 0);
+    const note = this.transmitFromHost(host, link, frame);
+    this.state.sentFrames.push({ frame, at: this.state.now, fromHostId: hostId });
+    this.log('send', `${host.name} 发出帧 #${frame.frameNo}：${frame.src} → ${frame.dst}，载荷 ${frame.payloadBytes}B，预算 ${frame.budget}`, {
+      deviceId: hostId,
+      frameNo: frame.frameNo,
+    });
+    this.hop({
+      frameNo: frame.frameNo,
+      copyId: this.state.inFlight[this.state.inFlight.length - 1].copyId,
+      deviceId: hostId,
+      inPort: null,
+      action: 'send',
+      outPorts: [],
+      note,
+      outerDst: frame.dst,
+    });
+    return { ok: true, frame };
+  }
+
+  /**
+   * 主机发一个 IPv4 探测报文：按已配置的直连目标或默认网关邻居解析外层目的二层地址，
+   * 目的 IP 保持原值。无邻居映射时明确丢弃，不改走其他目标。
+   */
+  sendIpv4Probe(
+    hostId: string,
+    dstIp: string,
+    payloadBytes: number,
+    ttl: number,
+    budget: number,
+  ): { ok: true; frame: Frame } | { ok: false; error: string } {
+    const host = this.hostCfg(hostId);
+    if (!host) return { ok: false, error: '发送方主机不存在' };
+    if (!host.ip) return { ok: false, error: '主机尚未配置 IPv4 地址' };
+    const dstNum = parseIpv4(dstIp);
+    if (dstNum === null) return { ok: false, error: `目的 IP 格式无效：${dstIp}` };
+    if (!Number.isInteger(payloadBytes) || payloadBytes <= 0) return { ok: false, error: '有效载荷必须为非空正整数字节' };
+    if (!Number.isInteger(ttl) || ttl < 1) return { ok: false, error: '剩余跳数 TTL 必须为 ≥1 的整数' };
+    if (!Number.isInteger(budget) || budget < 0) return { ok: false, error: '转发预算必须为非负整数' };
+
+    const plan = this.resolveHostSendPlan(host, dstIp, dstNum, ttl);
+    if (!plan.ok) return { ok: false, error: plan.error };
+    const link = this.linkOnPort(hostId, 0);
+    if (!link) return { ok: false, error: '主机未接线或链路已断开，无法发送' };
+
+    const frame: Frame = {
+      frameNo: this.state.nextFrameNo++,
+      src: host.mac,
+      dst: plan.plan.outerDst,
+      payloadBytes,
+      budget,
+      ip: plan.plan.ip,
+    };
+    const note = this.transmitFromHost(host, link, frame);
+    this.state.sentFrames.push({ frame, at: this.state.now, fromHostId: hostId });
+    this.log(
+      'send',
+      `${host.name} 发 IPv4 探测：${host.ip} → ${dstIp}，外层目的 ${frame.dst}，TTL ${ttl}，载荷 ${payloadBytes}B`,
+      { deviceId: hostId, frameNo: frame.frameNo },
+    );
+    this.hop({
+      frameNo: frame.frameNo,
+      copyId: this.state.inFlight[this.state.inFlight.length - 1].copyId,
+      deviceId: hostId,
+      inPort: null,
+      action: 'send',
+      outPorts: [],
+      note: `${plan.plan.note}；${note}`,
+      outerDst: frame.dst,
+      ttl,
+    });
+    return { ok: true, frame };
+  }
+
+  /** 主机把一帧推上其网卡并计入序列化占用 */
+  private transmitFromHost(host: HostConfig, link: LinkConfig, frame: Frame): string {
+    const peer = this.peerOf(link, host.id, 0);
     const ser = serializationMs(frame.payloadBytes, link.rateBytesPerMs);
-    const hostRt = this.state.hostRuntime[hostId];
-    // 主机只有一块网卡：连发帧依次序列化，出口占用期间后续帧排队
+    const hostRt = this.state.hostRuntime[host.id];
     const sentAt = Math.max(this.state.now, hostRt.linkBusyUntil);
     hostRt.linkBusyUntil = sentAt + ser;
     const arriveAt = sentAt + ser + link.propagationMs;
@@ -131,36 +230,67 @@ export class Engine {
       copyId,
       linkId: link.id,
       frame,
-      from: { deviceId: hostId, port: 0 },
+      from: { deviceId: host.id, port: 0 },
       to: { deviceId: peer.deviceId, port: peer.port },
       sentAt,
       arriveAt,
     };
     this.state.inFlight.push(inFlight);
-    this.state.sentFrames.push({ frame, at: this.state.now, fromHostId: hostId });
-    this.log('send', `${host.name} 发出帧 #${frame.frameNo}：${frame.src} → ${frame.dst}，载荷 ${frame.payloadBytes}B，预算 ${frame.budget}`, {
-      deviceId: hostId,
-      frameNo: frame.frameNo,
-    });
-    this.hop({
-      frameNo: frame.frameNo,
-      copyId,
-      deviceId: hostId,
-      inPort: null,
-      action: 'send',
-      outPorts: [],
-      note: `序列化 ${ser}ms + 传播 ${link.propagationMs}ms，完整帧将于 t=${arriveAt}ms 到达`,
-    });
-    return { ok: true, frame };
+    return `序列化 ${ser}ms + 传播 ${link.propagationMs}ms，完整帧将于 t=${arriveAt}ms 到达`;
   }
 
-  /** 拔线 / 重插。拔线丢弃在途帧与该端口排队副本，重插不复活任何帧 */
+  /** 计算主机发帧的外层目的与说明：同网段直连则用目的 IP 的邻居，否则用默认网关邻居 */
+  private resolveHostSendPlan(
+    host: HostConfig,
+    dstIp: string,
+    dstNum: number,
+    ttl: number,
+  ): { ok: true; plan: HostSendPlan } | { ok: false; error: string } {
+    const neighbors = host.neighbors ?? [];
+    let hopIp: string;
+    let reason: string;
+    if (host.ip && host.prefixLen !== undefined && sameSubnet(parseIpv4(host.ip)!, dstNum, host.prefixLen)) {
+      hopIp = dstIp;
+      reason = `目的 ${dstIp} 与主机 ${host.ip}/${host.prefixLen} 同网段：直连`;
+    } else if (host.gatewayIp) {
+      hopIp = host.gatewayIp;
+      reason = `目的 ${dstIp} 不在本网段：交给默认网关 ${host.gatewayIp}`;
+    } else {
+      return { ok: false, error: `目的 ${dstIp} 不在本网段且主机未配置默认网关，无法发送` };
+    }
+    const nb = this.findNeighbor(neighbors, hopIp);
+    if (!nb) {
+      return {
+        ok: false,
+        error: `出口 0 上缺少 ${hopIp} 的静态邻居映射（本实验不实现 ARP），已丢弃`,
+      };
+    }
+    return {
+      ok: true,
+      plan: {
+        outerDst: nb.mac,
+        ip: { srcIp: host.ip!, dstIp, ttl },
+        note: `${reason}；出口 0 邻居 ${hopIp} → ${nb.mac}`,
+      },
+    };
+  }
+
+  private findNeighbor(neighbors: NeighborEntry[], ip: string): NeighborEntry | undefined {
+    const n = parseIpv4(ip);
+    return neighbors.find((e) => parseIpv4(e.ip) === n);
+  }
+
+  private findNeighborOnPort(neighbors: NeighborEntry[], port: number, ip: string): NeighborEntry | undefined {
+    const n = parseIpv4(ip);
+    return neighbors.find((e) => e.port === port && parseIpv4(e.ip) === n);
+  }
+
+  /** 拔线 / 重插。拔线丢弃在途帧与各设备该端口排队副本，重插不复活任何帧 */
   setLinkConnected(linkId: string, connected: boolean): void {
     const link = this.state.links.find((l) => l.id === linkId);
     if (!link || link.connected === connected) return;
     link.connected = connected;
     if (!connected) {
-      // 在途帧：两个方向凡经过该链路的一律丢弃
       const dropped = this.state.inFlight.filter((f) => f.linkId === linkId);
       this.state.inFlight = this.state.inFlight.filter((f) => f.linkId !== linkId);
       for (const f of dropped) {
@@ -168,23 +298,39 @@ export class Engine {
           frameNo: f.frame.frameNo,
         });
       }
-      // 排队副本：两端设备上目标出口为该端口的副本立即释放缓冲并丢弃
       for (const ep of [link.a, link.b]) {
-        const rt = this.state.switchRuntime[ep.deviceId];
-        if (!rt) continue;
-        const purge = (q: QueuedFrame[]): QueuedFrame[] =>
-          q.filter((qf) => {
-            if (qf.outPort !== ep.port) return true;
-            rt.bufferUsed--;
-            this.log('link-down', `拔线丢弃排队副本 ${qf.copyId}（帧 #${qf.frame.frameNo}）`, {
-              deviceId: ep.deviceId,
-              port: ep.port,
-              frameNo: qf.frame.frameNo,
+        const swRt = this.state.switchRuntime[ep.deviceId];
+        if (swRt) {
+          const purge = (q: QueuedFrame[]): QueuedFrame[] =>
+            q.filter((qf) => {
+              if (qf.outPort !== ep.port) return true;
+              swRt.bufferUsed--;
+              this.log('link-down', `拔线丢弃排队副本 ${qf.copyId}（帧 #${qf.frame.frameNo}）`, {
+                deviceId: ep.deviceId,
+                port: ep.port,
+                frameNo: qf.frame.frameNo,
+              });
+              return false;
             });
-            return false;
-          });
-        rt.sharedQueue = purge(rt.sharedQueue);
-        rt.portQueues = rt.portQueues.map(purge);
+          swRt.sharedQueue = purge(swRt.sharedQueue);
+          swRt.portQueues = swRt.portQueues.map(purge);
+        }
+        const rRt = this.state.routerRuntime[ep.deviceId];
+        if (rRt) {
+          const q = rRt.portQueues[ep.port];
+          if (q) {
+            const kept = q.filter((qf) => {
+              rRt.bufferUsed--;
+              this.log('link-down', `拔线丢弃排队副本 ${qf.copyId}（帧 #${qf.frame.frameNo}）`, {
+                deviceId: ep.deviceId,
+                port: ep.port,
+                frameNo: qf.frame.frameNo,
+              });
+              return false;
+            });
+            rRt.portQueues[ep.port] = kept;
+          }
+        }
       }
       this.log('link-down', `链路 ${link.id} 已断开`);
     } else {
@@ -199,7 +345,7 @@ export class Engine {
     this.state.now = t;
     const before = this.state.logs.length;
 
-    // 1a. 发送完成：释放出口发送器
+    // 1a. 发送完成：释放交换机与路由器出口发送器
     for (const [id, rt] of Object.entries(this.state.switchRuntime)) {
       rt.transmitting.forEach((tx, port) => {
         if (tx && tx.finishAt === t) {
@@ -212,8 +358,20 @@ export class Engine {
         }
       });
     }
+    for (const [id, rt] of Object.entries(this.state.routerRuntime)) {
+      rt.transmitting.forEach((tx, port) => {
+        if (tx && tx.finishAt === t) {
+          rt.transmitting[port] = null;
+          this.log('tx-done', `接口 ${port} 完成帧 #${tx.frame.frameNo} 副本 ${tx.copyId} 的序列化，发送器释放`, {
+            deviceId: id,
+            port,
+            frameNo: tx.frame.frameNo,
+          });
+        }
+      });
+    }
 
-    // 1b. 学习项到期（按最后一次收到该源的模拟时刻老化）
+    // 1b. 学习项到期
     for (const [id, rt] of Object.entries(this.state.switchRuntime)) {
       const sw = this.switchCfg(id);
       if (!sw) continue;
@@ -274,7 +432,8 @@ export class Engine {
     if (target.kind === 'host') {
       const rt = this.state.hostRuntime[target.id];
       rt.received.push({ frame: f.frame, at: this.state.now, fromPort: f.to.port });
-      this.log('deliver', `${target.name} 完整收到帧 #${f.frame.frameNo}（${f.frame.src} → ${f.frame.dst}，载荷 ${f.frame.payloadBytes}B）`, {
+      const ipNote = f.frame.ip ? `，IPv4 ${f.frame.ip.srcIp}→${f.frame.ip.dstIp} TTL ${f.frame.ip.ttl}` : '';
+      this.log('deliver', `${target.name} 完整收到帧 #${f.frame.frameNo}（${f.frame.src} → ${f.frame.dst}，载荷 ${f.frame.payloadBytes}B${ipNote}）`, {
         deviceId: target.id,
         port: f.to.port,
         frameNo: f.frame.frameNo,
@@ -287,12 +446,20 @@ export class Engine {
         action: 'deliver',
         outPorts: [],
         note: '主机完整收帧，上交协议栈（教学模型中记入接收档案）',
+        outerDst: f.frame.dst,
+        ttl: f.frame.ip?.ttl,
       });
       return;
     }
 
-    // 交换机：完整帧到达才处理
-    const sw = target;
+    if (target.kind === 'switch') {
+      this.handleSwitchArrival(target, f);
+    } else {
+      this.handleRouterArrival(target, f);
+    }
+  }
+
+  private handleSwitchArrival(sw: SwitchConfig, f: InFlightFrame): void {
     const rt = this.state.switchRuntime[sw.id];
     const inPort = f.to.port;
     const link = this.linkOnPort(sw.id, inPort);
@@ -305,7 +472,6 @@ export class Engine {
       return;
     }
 
-    // 预算为零即丢弃（教学字段，非标准以太帧字段）
     if (f.frame.budget <= 0) {
       this.log('drop-budget', `帧 #${f.frame.frameNo} 副本 ${f.copyId} 转发预算为 0，丢弃以终止环路洪泛`, {
         deviceId: sw.id,
@@ -324,10 +490,8 @@ export class Engine {
       return;
     }
 
-    // 学习源地址所在入口（按最后一次收到该源的模拟时刻刷新；地址移动覆盖旧端口）
     this.learn(sw, rt, f.frame.src, inPort, f.frame.frameNo, f.copyId);
 
-    // 转发决策
     let outPorts: number[];
     let action: LogKind;
     let note: string;
@@ -358,15 +522,7 @@ export class Engine {
 
     if (action === 'drop-same-port' || action === 'drop-nolink') {
       this.log(action, note, { deviceId: sw.id, port: inPort, frameNo: f.frame.frameNo });
-      this.hop({
-        frameNo: f.frame.frameNo,
-        copyId: f.copyId,
-        deviceId: sw.id,
-        inPort,
-        action,
-        outPorts: [],
-        note,
-      });
+      this.hop({ frameNo: f.frame.frameNo, copyId: f.copyId, deviceId: sw.id, inPort, action, outPorts: [], note });
       return;
     }
 
@@ -388,7 +544,6 @@ export class Engine {
       return;
     }
 
-    // 洪泛全部副本原子计入缓冲：装不下就整帧丢弃
     const need = outPorts.length;
     if (rt.bufferUsed + need > sw.bufferCapacity) {
       this.log(
@@ -408,7 +563,7 @@ export class Engine {
       return;
     }
 
-    // 所有转发副本预算统一减 1
+    // 交换机不改 TTL，只把教学转发预算减 1
     const forwarded: Frame = { ...f.frame, budget: f.frame.budget - 1 };
     const copies: QueuedFrame[] = outPorts.map((p) => ({
       copyId: this.nextCopyId(),
@@ -434,7 +589,196 @@ export class Engine {
       inPort,
       action,
       outPorts,
-      note: `${note}；副本 ${copies.map((c) => c.copyId).join(', ')} 预算统一减 1`,
+      note: `${note}；副本 ${copies.map((c) => c.copyId).join(', ')} 预算统一减 1${f.frame.ip ? '（二层交换机不改 TTL）' : ''}`,
+      ttl: f.frame.ip?.ttl,
+    });
+  }
+
+  /**
+   * 路由器处理：仅接收目的二层地址为本接口的帧；必须承载 IPv4；
+   * 先查路由（最长前缀→管理优先数→序号），再查出口邻居映射，再检查 TTL。
+   * 目的 IP 始终保持原值；下一跳只决定这一跳外层帧目的地址。
+   */
+  private handleRouterArrival(router: RouterConfig, f: InFlightFrame): void {
+    const rt = this.state.routerRuntime[router.id];
+    const inPort = f.to.port;
+    const itf = router.interfaces.find((i) => i.port === inPort);
+    if (!itf) return;
+
+    if (f.frame.dst !== itf.mac) {
+      this.log('drop-not-for-me', `帧 #${f.frame.frameNo} 外层目的 ${f.frame.dst} 不是接口 ${inPort} 的 ${itf.mac}，路由器忽略`, {
+        deviceId: router.id,
+        port: inPort,
+        frameNo: f.frame.frameNo,
+      });
+      this.hop({
+        frameNo: f.frame.frameNo,
+        copyId: f.copyId,
+        deviceId: router.id,
+        inPort,
+        action: 'drop-not-for-me',
+        outPorts: [],
+        note: `仅处理发给本接口二层地址 ${itf.mac} 的帧`,
+      });
+      return;
+    }
+
+    if (!f.frame.ip) {
+      this.log('drop-not-ip', `帧 #${f.frame.frameNo} 不含 IPv4 报文，路由器丢弃`, {
+        deviceId: router.id,
+        port: inPort,
+        frameNo: f.frame.frameNo,
+      });
+      this.hop({
+        frameNo: f.frame.frameNo,
+        copyId: f.copyId,
+        deviceId: router.id,
+        inPort,
+        action: 'drop-not-ip',
+        outPorts: [],
+        note: '缺少 IPv4 报文头，无法查路由',
+      });
+      return;
+    }
+
+    const ip = f.frame.ip;
+    const { best, candidates } = lookupRoute(router.routes, ip.dstIp);
+    const probeLines = candidates.map((c) => `${c.route.network}/${c.route.prefixLen} ${c.matched ? '命中' : '未命中'}`);
+    const probeText = probeLines.length ? `；逐条探测：${probeLines.join('，')}` : '；路由表为空';
+
+    if (!best) {
+      this.log('drop-no-route', `目的 ${ip.dstIp} 无匹配路由（含未配置默认路由），丢弃${probeText}`, {
+        deviceId: router.id,
+        port: inPort,
+        frameNo: f.frame.frameNo,
+      });
+      this.hop({
+        frameNo: f.frame.frameNo,
+        copyId: f.copyId,
+        deviceId: router.id,
+        inPort,
+        action: 'drop-no-route',
+        outPorts: [],
+        note: `无匹配路由${probeText}`,
+        ttl: ip.ttl,
+      });
+      return;
+    }
+
+    // TTL：收到后先检查剩余跳数，≤1 丢弃；否则减 1 再封帧
+    if (ip.ttl <= 1) {
+      this.log('drop-ttl', `帧 #${f.frame.frameNo} 到达 ${router.name} 时 TTL=${ip.ttl} ≤ 1，丢弃（跳数耗尽）`, {
+        deviceId: router.id,
+        port: inPort,
+        frameNo: f.frame.frameNo,
+      });
+      this.hop({
+        frameNo: f.frame.frameNo,
+        copyId: f.copyId,
+        deviceId: router.id,
+        inPort,
+        action: 'drop-ttl',
+        outPorts: [],
+        note: `命中 ${best.network}/${best.prefixLen}，但 TTL=${ip.ttl} ≤ 1，丢弃`,
+        ttl: ip.ttl,
+      });
+      return;
+    }
+
+    const outPort = best.egressPort;
+    const outLink = this.linkOnPort(router.id, outPort);
+    if (!outLink) {
+      this.log('drop-egress-down', `命中路由 ${best.network}/${best.prefixLen} 的出口 ${outPort} 已断开，明确丢弃，不改走次优路由`, {
+        deviceId: router.id,
+        port: inPort,
+        frameNo: f.frame.frameNo,
+      });
+      this.hop({
+        frameNo: f.frame.frameNo,
+        copyId: f.copyId,
+        deviceId: router.id,
+        inPort,
+        action: 'drop-egress-down',
+        outPorts: [],
+        note: `命中 ${best.network}/${best.prefixLen} → 出口 ${outPort}，但该出口断开：不改走次优路由`,
+        ttl: ip.ttl,
+      });
+      return;
+    }
+
+    // 外层目的二层地址：直连映射最终目的 IP，间接用配置的下一跳
+    const hopIp = nextHopIpOf(best, ip.dstIp);
+    const nb = this.findNeighborOnPort(router.neighbors, outPort, hopIp);
+    if (!nb) {
+      this.log('drop-no-neighbor', `出口 ${outPort} 上缺少 ${hopIp} 的静态邻居映射，丢弃（不实现 ARP，不改走次优路由）`, {
+        deviceId: router.id,
+        port: inPort,
+        frameNo: f.frame.frameNo,
+      });
+      this.hop({
+        frameNo: f.frame.frameNo,
+        copyId: f.copyId,
+        deviceId: router.id,
+        inPort,
+        action: 'drop-no-neighbor',
+        outPorts: [],
+        note: `命中 ${best.network}/${best.prefixLen} → 出口 ${outPort}，但出口上无 ${hopIp} 的二层映射：明确丢弃`,
+        ttl: ip.ttl,
+      });
+      return;
+    }
+
+    if (rt.bufferUsed + 1 > router.bufferCapacity) {
+      this.log('drop-buffer', `路由器缓冲不足（已用 ${rt.bufferUsed}/${router.bufferCapacity}），丢弃帧 #${f.frame.frameNo}`, {
+        deviceId: router.id,
+        port: inPort,
+        frameNo: f.frame.frameNo,
+      });
+      this.hop({
+        frameNo: f.frame.frameNo,
+        copyId: f.copyId,
+        deviceId: router.id,
+        inPort,
+        action: 'drop-buffer',
+        outPorts: [],
+        note: '出口缓冲不足，丢弃',
+        ttl: ip.ttl,
+      });
+      return;
+    }
+
+    // 重新封帧：TTL 减 1，源/目的 MAC 换成本跳，目的 IP 保持原值
+    const forwarded: Frame = {
+      ...f.frame,
+      src: itf.mac,
+      dst: nb.mac,
+      budget: f.frame.budget,
+      ip: { srcIp: ip.srcIp, dstIp: ip.dstIp, ttl: ip.ttl - 1 },
+    };
+    const copy: QueuedFrame = {
+      copyId: this.nextCopyId(),
+      frame: forwarded,
+      enqueuedAt: this.state.now,
+      outPort,
+    };
+    rt.bufferUsed += 1;
+    rt.portQueues[outPort].push(copy);
+
+    this.log(
+      'route',
+      `${router.name} 为 ${ip.dstIp} 选出 ${best.network}/${best.prefixLen} → 出口 ${outPort}${best.nextHop ? `，下一跳 ${best.nextHop}` : '（直连）'}；外层目的 ${nb.mac}，TTL ${ip.ttl}→${ip.ttl - 1}${probeText}`,
+      { deviceId: router.id, port: inPort, frameNo: f.frame.frameNo },
+    );
+    this.hop({
+      frameNo: f.frame.frameNo,
+      copyId: f.copyId,
+      deviceId: router.id,
+      inPort,
+      action: 'route',
+      outPorts: [outPort],
+      note: `最长前缀 ${best.network}/${best.prefixLen}（管理优先 ${best.adminDistance}，序号 ${best.seq}）${best.nextHop ? `，下一跳 ${best.nextHop}` : '，直连'}；出口 ${outPort} 邻居 ${hopIp}→${nb.mac}；TTL ${ip.ttl}→${ip.ttl - 1}，目的 IP 仍为 ${ip.dstIp}${probeText}`,
+      outerDst: nb.mac,
+      ttl: ip.ttl - 1,
     });
   }
 
@@ -500,8 +844,6 @@ export class Engine {
     for (const sw of this.state.devices.filter((d): d is SwitchConfig => d.kind === 'switch')) {
       const rt = this.state.switchRuntime[sw.id];
       if (sw.queueModel === 'shared') {
-        // 单一发送器：队头不出队，后续帧不能绕过 —— 队头阻塞由此产生
-        // 发送器状态记录在队头帧目标出口对应的 transmitting 槽位上
         if (!rt.transmitting.some((tx) => tx !== null)) {
           while (rt.sharedQueue.length > 0) {
             const qf = rt.sharedQueue.shift()!;
@@ -515,12 +857,11 @@ export class Engine {
               });
               continue;
             }
-            this.startTransmit(sw.id, rt, qf, link, t);
-            break; // 同一时刻共享发送器只启动一帧
+            this.startSwitchTransmit(sw.id, rt, qf, link, t);
+            break;
           }
         }
       } else {
-        // 每出口独立：各出口可并发，各自保持 FIFO
         for (let p = 0; p < sw.portCount; p++) {
           if (rt.transmitting[p] !== null) continue;
           const q = rt.portQueues[p];
@@ -536,15 +877,59 @@ export class Engine {
               });
               continue;
             }
-            this.startTransmit(sw.id, rt, qf, link, t);
+            this.startSwitchTransmit(sw.id, rt, qf, link, t);
             break;
           }
         }
       }
     }
+
+    // 路由器：每出口独立 FIFO
+    for (const router of this.state.devices.filter((d): d is RouterConfig => d.kind === 'router')) {
+      const rt = this.state.routerRuntime[router.id];
+      if (!rt) continue;
+      for (let p = 0; p < router.portCount; p++) {
+        if (rt.transmitting[p] !== null) continue;
+        const q = rt.portQueues[p];
+        while (q.length > 0) {
+          const qf = q.shift()!;
+          const link = this.linkOnPort(router.id, qf.outPort);
+          rt.bufferUsed--;
+          if (!link) {
+            this.log('drop-nolink', `排队副本 ${qf.copyId} 的接口 ${qf.outPort} 已断开，丢弃`, {
+              deviceId: router.id,
+              port: qf.outPort,
+              frameNo: qf.frame.frameNo,
+            });
+            continue;
+          }
+          this.startRouterTransmit(router.id, rt, qf, link, t);
+          break;
+        }
+      }
+    }
   }
 
-  private startTransmit(
+  private pushInFlight(
+    deviceId: string,
+    qf: QueuedFrame,
+    link: LinkConfig,
+    t: number,
+    ser: number,
+  ): void {
+    const peer = this.peerOf(link, deviceId, qf.outPort);
+    this.state.inFlight.push({
+      copyId: qf.copyId,
+      linkId: link.id,
+      frame: qf.frame,
+      from: { deviceId, port: qf.outPort },
+      to: { deviceId: peer.deviceId, port: peer.port },
+      sentAt: t,
+      arriveAt: t + ser + link.propagationMs,
+    });
+  }
+
+  private startSwitchTransmit(
     switchId: string,
     rt: SwitchRuntime,
     qf: QueuedFrame,
@@ -552,17 +937,19 @@ export class Engine {
     t: number,
   ): void {
     const ser = serializationMs(qf.frame.payloadBytes, link.rateBytesPerMs);
-    const finishAt = t + ser; // 副本开始发送即释放缓冲；出口占用序列化整数毫秒
-    const peer = this.peerOf(link, switchId, qf.outPort);
-    rt.transmitting[qf.outPort] = { copyId: qf.copyId, frame: qf.frame, outPort: qf.outPort, finishAt };
-    this.state.inFlight.push({
-      copyId: qf.copyId,
-      linkId: link.id,
-      frame: qf.frame,
-      from: { deviceId: switchId, port: qf.outPort },
-      to: { deviceId: peer.deviceId, port: peer.port },
-      sentAt: t,
-      arriveAt: finishAt + link.propagationMs, // 完整帧到达才处理
-    });
+    rt.transmitting[qf.outPort] = { copyId: qf.copyId, frame: qf.frame, outPort: qf.outPort, finishAt: t + ser };
+    this.pushInFlight(switchId, qf, link, t, ser);
+  }
+
+  private startRouterTransmit(
+    routerId: string,
+    rt: RouterRuntime,
+    qf: QueuedFrame,
+    link: LinkConfig,
+    t: number,
+  ): void {
+    const ser = serializationMs(qf.frame.payloadBytes, link.rateBytesPerMs);
+    rt.transmitting[qf.outPort] = { copyId: qf.copyId, frame: qf.frame, outPort: qf.outPort, finishAt: t + ser };
+    this.pushInFlight(routerId, qf, link, t, ser);
   }
 }

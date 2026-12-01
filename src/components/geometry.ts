@@ -1,9 +1,11 @@
 import { DeviceConfig } from '../sim/types';
 
 export const HOST_W = 96;
-export const HOST_H = 58;
+export const HOST_H = 66;
 export const SW_W = 148;
 export const SW_H = 78;
+export const ROUTER_W = 168;
+export const ROUTER_H = 84;
 export const PORT_R = 6;
 
 export interface Point {
@@ -16,13 +18,16 @@ export function getPortPos(device: DeviceConfig, port: number): Point {
   if (device.kind === 'host') {
     return { x: device.x + HOST_W, y: device.y + HOST_H / 2 };
   }
-  const slot = SW_W / (device.portCount + 1);
-  return { x: device.x + slot * (port + 1), y: device.y + SW_H };
+  const w = device.kind === 'switch' ? SW_W : ROUTER_W;
+  const h = device.kind === 'switch' ? SW_H : ROUTER_H;
+  void h;
+  const slot = w / (device.portCount + 1);
+  return { x: device.x + slot * (port + 1), y: device.y + (device.kind === 'switch' ? SW_H : ROUTER_H) };
 }
 
 export function deviceCenter(d: DeviceConfig): Point {
-  const w = d.kind === 'host' ? HOST_W : SW_W;
-  const h = d.kind === 'host' ? HOST_H : SW_H;
+  const w = d.kind === 'host' ? HOST_W : d.kind === 'switch' ? SW_W : ROUTER_W;
+  const h = d.kind === 'host' ? HOST_H : d.kind === 'switch' ? SW_H : ROUTER_H;
   return { x: d.x + w / 2, y: d.y + h / 2 };
 }
 

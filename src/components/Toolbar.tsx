@@ -25,6 +25,7 @@ export function Toolbar() {
     { id: 'select', label: '选择/拖动', hint: '移动设备、点选查看详情' },
     { id: 'host', label: '加主机', hint: '在画布空白处点击放置主机' },
     { id: 'switch', label: '加交换机', hint: '在画布空白处点击放置交换机' },
+    { id: 'router', label: '加路由器', hint: '在画布空白处点击放置教学路由器' },
     { id: 'link', label: '接线', hint: '依次点两个端口建立点对点链路' },
     { id: 'delete', label: '删除', hint: '点击设备或链路删除' },
   ];
@@ -52,7 +53,7 @@ export function Toolbar() {
   return (
     <div className="toolbar">
       <div className="toolbar-group">
-        <span className="brand">局域网二层实验台</span>
+        <span className="brand">局域网转发 · 路由器实验台</span>
       </div>
       <div className="toolbar-group">
         {tools.map((t) => (

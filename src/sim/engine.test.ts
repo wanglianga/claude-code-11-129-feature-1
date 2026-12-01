@@ -436,3 +436,262 @@ describe('输入校验', () => {
     expect(r.ok).toBe(false);
   });
 });
+
+// ---------------- 路由器三层转发 ----------------
+
+import { lookupRoute, compareRoutes, validateRouteInput } from './routing';
+import { ipInPrefix, normalizeNetwork, parseIpv4, ipv4ToString } from './ip';
+import { RouterConfig, RouteEntry } from './types';
+
+function router(p: Project, name: string): RouterConfig {
+  return p.devices.find((d) => d.kind === 'router' && d.name === name) as RouterConfig;
+}
+
+const probeDst = '10.2.3.9';
+
+describe('IPv4 前缀工具', () => {
+  it('点分十进制与 32 位整数互转，拒绝非法与主机位非零', () => {
+    expect(parseIpv4('10.2.3.9')).toBe(ipv4ToString(parseIpv4('10.2.3.9')!).split('.').reduce((a, o) => a * 256 + Number(o), 0));
+    expect(parseIpv4('256.0.0.1')).toBeNull();
+    expect(parseIpv4('10.2.3')).toBeNull();
+    expect(parseIpv4('010.0.0.1')).toBeNull();
+    const norm = normalizeNetwork('10.2.3.9', 24);
+    expect(norm.ok && norm.networkText).toBe('10.2.3.0');
+    // 主机位非零应被校验拒绝，而不是被静默改写成网络地址
+    expect(validateRouteInput({ network: '10.2.3.9', prefixLen: 24, egressPort: 0, nextHop: null, adminDistance: 1 }, 4).ok).toBe(false);
+    expect(ipInPrefix(parseIpv4('10.2.3.9')!, parseIpv4('10.2.0.0')!, 16)).toBe(true);
+    expect(ipInPrefix(parseIpv4('10.3.0.1')!, parseIpv4('10.2.0.0')!, 16)).toBe(false);
+  });
+
+  it('按位而非字符串包含：10.2.30.1 不属于 10.2.3.0/24', () => {
+    expect(ipInPrefix(parseIpv4('10.2.30.1')!, parseIpv4('10.2.3.0')!, 24)).toBe(false);
+    const routes: RouteEntry[] = [
+      { id: 'a', seq: 1, network: '10.2.3.0', prefixLen: 24, egressPort: 0, nextHop: null, adminDistance: 1 },
+      { id: 'b', seq: 2, network: '10.2.0.0', prefixLen: 16, egressPort: 1, nextHop: '10.20.0.2', adminDistance: 5 },
+      { id: 'c', seq: 3, network: '0.0.0.0', prefixLen: 0, egressPort: 2, nextHop: '10.99.0.2', adminDistance: 10 },
+    ];
+    const r = lookupRoute(routes, '10.2.30.1');
+    expect(r.best?.id).toBe('b'); // 只命中 /16 与 /0，最长前缀胜出
+  });
+});
+
+describe('路由匹配次序', () => {
+  it('最长前缀优先，其次管理优先数，仍同值取较小序号', () => {
+    const base = (over: Partial<RouteEntry>): RouteEntry => ({
+      id: 'x', seq: 1, network: '10.2.0.0', prefixLen: 16, egressPort: 1, nextHop: '10.20.0.2', adminDistance: 5, ...over,
+    });
+    const a = base({ id: 'a', seq: 3, network: '10.2.3.0', prefixLen: 24, adminDistance: 20 });
+    const b = base({ id: 'b', seq: 4, network: '10.2.0.0', prefixLen: 16, adminDistance: 1 });
+    expect(lookupRoute([b, a], probeDst).best?.id).toBe('a'); // 更长前缀胜出，即使 adm 很差
+    // 同长：管理优先数更小优先
+    const c = base({ id: 'c', seq: 5, network: '10.2.3.0', prefixLen: 24, adminDistance: 2 });
+    const d = base({ id: 'd', seq: 6, network: '10.2.3.0', prefixLen: 24, adminDistance: 7 });
+    expect(lookupRoute([d, c], probeDst).best?.id).toBe('c');
+    // 同长同 adm：序号更小优先
+    const e = base({ id: 'e', seq: 9, network: '10.2.3.0', prefixLen: 24, adminDistance: 2 });
+    const f = base({ id: 'f', seq: 8, network: '10.2.3.0', prefixLen: 24, adminDistance: 2 });
+    expect(lookupRoute([e, f], probeDst).best?.id).toBe('f');
+    expect(compareRoutes({ ...a, id: 'a' }, { ...b, id: 'b' })).toBeLessThan(0);
+  });
+});
+
+describe('⑦ 路由：最长前缀与删除回退', () => {
+  it('目的 10.2.3.9 依次命中 /24、删后落回 /16、再删落回 /0，且日志逐条显示探测', () => {
+    const p = scenario('routing');
+    const r1 = router(p, 'R1');
+    const sHost = host(p, 'S');
+    const eng = engineOf(p);
+
+    // 第一次：命中 /24，出口0
+    eng.sendIpv4Probe(sHost.id, probeDst, 10, 8, 32);
+    eng.runUntilIdle();
+    const route1 = p.logs.filter((l) => l.kind === 'route').at(-1)!;
+    expect(route1.detail).toContain('10.2.3.0/24');
+    expect(route1.detail).toContain('出口 0');
+    expect(route1.detail).toContain('10.2.3.0/24 命中');
+    expect(route1.detail).toContain('10.2.0.0/16 命中'); // /16 也命中，但 /24 更长
+    expect(route1.detail).toContain('0.0.0.0/0 命中');
+    // 探针最终发给 H1（10.2.3.9）
+    expect(p.hostRuntime[host(p, 'H1').id].received.length).toBe(1);
+
+    // 删除 /24（树叶）
+    const leaf = r1.routes.find((r) => r.network === '10.2.3.0' && r.prefixLen === 24)!;
+    useLabRemoveRoute(r1, leaf.id);
+    eng.sendIpv4Probe(sHost.id, probeDst, 10, 8, 32);
+    eng.runUntilIdle();
+    const route2 = p.logs.filter((l) => l.kind === 'route').at(-1)!;
+    expect(route2.detail).toContain('10.2.0.0/16');
+    expect(route2.detail).toContain('出口 1');
+    // 新外层目的为 /16 下一跳邻居（Hmid）
+    expect(route2.detail).toContain(host(p, 'Hmid').mac);
+    expect(r1.routes.some((r) => r.prefixLen === 0)).toBe(true); // 祖先 /0 仍在
+
+    // 再删 /16 → 落回 /0
+    const mid = r1.routes.find((r) => r.prefixLen === 16)!;
+    useLabRemoveRoute(r1, mid.id);
+    eng.sendIpv4Probe(sHost.id, probeDst, 10, 8, 32);
+    eng.runUntilIdle();
+    const route3 = p.logs.filter((l) => l.kind === 'route').at(-1)!;
+    expect(route3.detail).toContain('0.0.0.0/0');
+    expect(route3.detail).toContain('出口 2');
+    expect(route3.detail).toContain(host(p, 'Hdef').mac);
+  });
+
+  it('删除树叶后祖先仍在，路由表保留 /16 与 /0', () => {
+    const p = scenario('leaf-delete');
+    const r1 = router(p, 'R1');
+    expect(r1.routes.some((r) => r.network === '10.2.3.0' && r.prefixLen === 24)).toBe(false);
+    expect(r1.routes.filter((r) => r.prefixLen === 16)).toHaveLength(1);
+    expect(r1.routes.filter((r) => r.prefixLen === 0)).toHaveLength(1);
+  });
+
+  it('已在链路上的帧保持原封装：改表只影响之后到达该路由器的报文', () => {
+    const p = scenario('routing');
+    const r1 = router(p, 'R1');
+    const sHost = host(p, 'S');
+    const eng = engineOf(p);
+    eng.sendIpv4Probe(sHost.id, probeDst, 10, 8, 32);
+    // 推进到帧已离开 R1、在途于出口0 链路上（from 为 R1 端口 0）
+    let inFlight: (typeof p.inFlight)[number] | undefined;
+    for (let i = 0; i < 200; i++) {
+      eng.step();
+      inFlight = p.inFlight.find((f) => f.from.deviceId === r1.id && f.from.port === 0);
+      if (inFlight) break;
+    }
+    expect(inFlight).toBeTruthy();
+    // 此刻删除 /24，把 /16 提前；但在途帧的外层封装已是出口0 邻居
+    const frozenDst = inFlight!.frame.dst;
+    useLabRemoveRoute(r1, r1.routes.find((r) => r.prefixLen === 24)!.id);
+    eng.runUntilIdle();
+    // 在途帧仍按原封装到达 H1（10.2.3.9），未被新表改写
+    expect(frozenDst).toBe(host(p, 'H1').mac);
+    expect(p.hostRuntime[host(p, 'H1').id].received.length).toBe(1);
+  });
+});
+
+describe('⑧⑨⑩ 路由边界场景', () => {
+  it('同长前缀按管理优先数选择出口', () => {
+    const p = scenario('same-length');
+    const r1 = router(p, 'R1');
+    const sHost = host(p, 'S');
+    const eng = engineOf(p);
+    const res = lookupRoute(r1.routes, probeDst);
+    expect(res.best?.egressPort).toBe(0); // 直连 /24 adm 1 胜过分支 /24 adm 9
+    eng.sendIpv4Probe(sHost.id, probeDst, 10, 8, 32);
+    eng.runUntilIdle();
+    const route = p.logs.filter((l) => l.kind === 'route').at(-1)!;
+    expect(route.detail).toContain('出口 0');
+  });
+
+  it('缺邻居映射时明确丢弃，不改走次优路由', () => {
+    const p = scenario('no-neighbor');
+    const sHost = host(p, 'S');
+    const eng = engineOf(p);
+    eng.sendIpv4Probe(sHost.id, probeDst, 10, 8, 32);
+    eng.runUntilIdle();
+    expect(kinds(p)).toContain('drop-no-neighbor');
+    expect(kinds(p)).not.toContain('route');
+    expect(p.hostRuntime[host(p, 'H1').id].received.length).toBe(0);
+  });
+
+  it('TTL=1 在路由器处丢弃；TTL=2 可转发一次', () => {
+    const p = scenario('ttl');
+    const sHost = host(p, 'S');
+    const eng = engineOf(p);
+    eng.sendIpv4Probe(sHost.id, probeDst, 10, 1, 32);
+    eng.runUntilIdle();
+    expect(kinds(p)).toContain('drop-ttl');
+    expect(p.hostRuntime[host(p, 'H1').id].received.length).toBe(0);
+
+    const p2 = scenario('ttl');
+    const s2 = host(p2, 'S');
+    const eng2 = engineOf(p2);
+    eng2.sendIpv4Probe(s2.id, probeDst, 10, 2, 32);
+    eng2.runUntilIdle();
+    expect(kinds(p2)).toContain('route');
+    const delivered = p2.hostRuntime[host(p2, 'H1').id].received;
+    expect(delivered.length).toBe(1);
+    expect(delivered[0].frame.ip?.ttl).toBe(1); // 转发时减 1
+  });
+
+  it('出口断开时明确丢弃，不改走次优路由', () => {
+    const p = scenario('routing');
+    const sHost = host(p, 'S');
+    const eng = engineOf(p);
+    const r1 = router(p, 'R1');
+    const outLink = p.links.find((l) => l.a.deviceId === r1.id && l.a.port === 0) ?? p.links.find((l) => l.b.deviceId === r1.id && l.b.port === 0)!;
+    eng.setLinkConnected(outLink.id, false);
+    eng.sendIpv4Probe(sHost.id, probeDst, 10, 8, 32);
+    eng.runUntilIdle();
+    expect(kinds(p)).toContain('drop-egress-down');
+  });
+
+  it('路由器只处理发给本接口二层地址的帧', () => {
+    const p = scenario('routing');
+    const sHost = host(p, 'S');
+    const eng = engineOf(p);
+    // 直接构造一个外层目的不是 R1 出口3 的帧：用二层帧表单发往未知 MAC
+    eng.sendFrame(sHost.id, '02:00:00:00:00:77', 10, 32);
+    eng.runUntilIdle();
+    expect(kinds(p)).toContain('drop-not-for-me');
+  });
+
+  it('报文目的 IP 跨跳保持原值，外层目的按下一跳变化', () => {
+    const p = scenario('leaf-delete'); // 直接命中 /16 → 出口1 下一跳 Hmid
+    const sHost = host(p, 'S');
+    const eng = engineOf(p);
+    eng.sendIpv4Probe(sHost.id, probeDst, 10, 8, 32);
+    eng.runUntilIdle();
+    const hmidRecv = p.hostRuntime[host(p, 'Hmid').id].received;
+    expect(hmidRecv.length).toBe(1);
+    expect(hmidRecv[0].frame.ip?.dstIp).toBe(probeDst); // 目的 IP 不变
+    const route = p.logs.filter((l) => l.kind === 'route').at(-1)!;
+    expect(route.detail).toContain(host(p, 'Hmid').mac);
+  });
+});
+
+/** 测试辅助：删除一条路由项（不经过 UI store） */
+function useLabRemoveRoute(router: RouterConfig, routeId: string): void {
+  router.routes = router.routes.filter((r) => r.id !== routeId);
+}
+
+describe('存档恢复与工程校验', () => {
+  it('全部内置场景通过 validateTopology', () => {
+    for (const s of SCENARIOS) {
+      const p = s.build();
+      const err = validateTopology(p.devices, p.links);
+      expect(err, `场景 ${s.title}: ${err}`).toBeNull();
+    }
+  });
+
+  it('JSON 往返保留路由表、邻居映射与接口地址（存档恢复）', () => {
+    const p = scenario('routing');
+    const round = JSON.parse(JSON.stringify(p)) as Project;
+    const r1a = router(p, 'R1');
+    const r1b = router(round, 'R1');
+    expect(r1b.routes).toEqual(r1a.routes);
+    expect(r1b.neighbors).toEqual(r1a.neighbors);
+    expect(r1b.interfaces).toEqual(r1a.interfaces);
+    // 恢复后的路由查找结果一致
+    expect(lookupRoute(r1b.routes, probeDst).best?.id).toBe(lookupRoute(r1a.routes, probeDst).best?.id);
+  });
+
+  it('路由器主机位非零的路由在拓扑校验中被拒绝', () => {
+    const p = scenario('routing');
+    const r1 = router(p, 'R1');
+    r1.routes.push({ id: 'bad', seq: 999, network: '10.2.3.9', prefixLen: 24, egressPort: 0, nextHop: null, adminDistance: 1 });
+    expect(validateTopology(p.devices, p.links)).not.toBeNull();
+  });
+});
+
+describe('路由器仅处理 IPv4 报文', () => {
+  it('外层目的为本接口但无 IPv4 报文头的二层帧按 drop-not-ip 丢弃', () => {
+    const p = scenario('routing');
+    const sHost = host(p, 'S');
+    const eng = engineOf(p);
+    const r = eng.sendFrame(sHost.id, '06:00:00:00:00:03', 10, 8); // R1 出口3 的接口二层地址
+    expect(r.ok).toBe(true);
+    eng.runUntilIdle();
+    expect(kinds(p)).toContain('drop-not-ip');
+  });
+});

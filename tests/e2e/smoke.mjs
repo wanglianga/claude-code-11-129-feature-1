@@ -173,13 +173,91 @@ await runIdle();
 s = await getState();
 if (recv(s, f2.id) !== 0) throw new Error('拔线：重插不应复活旧帧');
 
-// ---------- IndexedDB 工程恢复 ----------
-await loadScenario('flood');
+// ---------- 路由场景：最长前缀 / 删除回退 / 同长优先 / 缺邻居 / TTL / 删树叶祖先保留 ----------
+const router = (s, name) => s.project.devices.find((d) => d.kind === 'router' && d.name === name);
+
+async function sendProbeUI(hostId, dstIp, ttl = 8, bytes = 10, budget = 32) {
+  await selectDevice(hostId);
+  await page.locator('input[name="dstIp"]').fill(dstIp);
+  await page.locator('input[name="probeBytes"]').fill(String(bytes));
+  await page.locator('input[name="ttl"]').fill(String(ttl));
+  await page.locator('input[name="probeBudget"]').fill(String(budget));
+  await page.getByRole('button', { name: '发送探测' }).click();
+  await sleep(50);
+}
+const lastRouteDetail = (s) => {
+  const rs = s.project.logs.filter((l) => l.kind === 'route');
+  return rs.length ? rs[rs.length - 1].detail : '';
+};
+
+await loadScenario('routing');
 s = await getState();
-await sendFromHost(host(s, 'H1').id, host(s, 'H2').mac);
+const sHost = host(s, 'S');
+await sendProbeUI(sHost.id, '10.2.3.9');
+await runIdle();
+s = await getState();
+if (!lastRouteDetail(s).includes('10.2.3.0/24')) throw new Error('路由：首探应命中 /24');
+// 通过 UI 删除 /24 树叶，再探测：落回 /16
+let r1 = router(s, 'R1');
+let leaf = r1.routes.find((r) => r.network === '10.2.3.0' && r.prefixLen === 24);
+await action('removeRouteEntry', r1.id, leaf.id);
+await sendProbeUI(sHost.id, '10.2.3.9');
+await runIdle();
+s = await getState();
+if (!lastRouteDetail(s).includes('10.2.0.0/16')) throw new Error('路由：删 /24 后应落回 /16');
+// 再删 /16：落回 /0
+r1 = router(s, 'R1');
+const mid = r1.routes.find((r) => r.prefixLen === 16);
+await action('removeRouteEntry', r1.id, mid.id);
+await sendProbeUI(sHost.id, '10.2.3.9');
+await runIdle();
+s = await getState();
+if (!lastRouteDetail(s).includes('0.0.0.0/0')) throw new Error('路由：删 /16 后应落回 /0');
+// 日志探测过程与命中/未命中文本确实渲染到日志表
+if ((await page.locator('.log-row').count()) < 5) throw new Error('路由：日志表未渲染');
+
+// 同长优先
+await loadScenario('same-length');
+s = await getState();
+await sendProbeUI(host(s, 'S').id, '10.2.3.9');
+await runIdle();
+s = await getState();
+if (!lastRouteDetail(s).includes('出口 0')) throw new Error('同长优先：管理优先数更小的出口0 应胜出');
+
+// 缺邻居明确丢弃
+await loadScenario('no-neighbor');
+s = await getState();
+await sendProbeUI(host(s, 'S').id, '10.2.3.9');
+await runIdle();
+s = await getState();
+if (!kinds(s).includes('drop-no-neighbor')) throw new Error('缺邻居：应明确丢弃');
+
+// TTL 耗尽
+await loadScenario('ttl');
+s = await getState();
+await sendProbeUI(host(s, 'S').id, '10.2.3.9', 1);
+await runIdle();
+s = await getState();
+if (!kinds(s).includes('drop-ttl')) throw new Error('TTL：TTL=1 应在路由器处丢弃');
+
+// 删树叶祖先保留
+await loadScenario('leaf-delete');
+s = await getState();
+r1 = router(s, 'R1');
+if (r1.routes.some((r) => r.prefixLen === 24)) throw new Error('删树叶：/24 应已删除');
+if (!r1.routes.some((r) => r.prefixLen === 16) || !r1.routes.some((r) => r.prefixLen === 0))
+  throw new Error('删树叶：祖先 /16 与 /0 应保留');
+
+// ---------- IndexedDB 工程恢复 ----------
+// 用路由场景验证：自动保存/刷新恢复后，路由表、邻居映射与接口地址都还在（存档恢复）
+await loadScenario('routing');
+s = await getState();
+await sendProbeUI(host(s, 'S').id, '10.2.3.9');
 await runIdle();
 await sleep(600); // 等待自动写入 IndexedDB
 const before = await getState();
+const routesBefore = JSON.stringify(router(before, 'R1').routes.map((r) => `${r.network}/${r.prefixLen}@${r.egressPort}`));
+const neighborsBefore = JSON.stringify(router(before, 'R1').neighbors.map((n) => `${n.port}:${n.ip}`));
 const snapshot = { now: before.project.now, logs: before.project.logs.length, seq: before.project.nextEventSeq };
 await page.reload();
 await page.waitForFunction(() => window.__lab !== undefined);
@@ -188,7 +266,13 @@ const after = await getState();
 if (after.project.now !== snapshot.now || after.project.logs.length !== snapshot.logs || after.project.nextEventSeq !== snapshot.seq) {
   throw new Error('IndexedDB 恢复后时钟/日志/事件序号不一致');
 }
+if (JSON.stringify(router(after, 'R1').routes.map((r) => `${r.network}/${r.prefixLen}@${r.egressPort}`)) !== routesBefore) {
+  throw new Error('存档恢复后路由表不一致');
+}
+if (JSON.stringify(router(after, 'R1').neighbors.map((n) => `${n.port}:${n.ip}`)) !== neighborsBefore) {
+  throw new Error('存档恢复后邻居映射不一致');
+}
 
 if (errors.length) throw new Error('浏览器控制台错误：\n' + errors.join('\n'));
-console.log('SMOKE OK：六场景 + 队头阻塞对照 + 拔线 + IndexedDB 恢复全部通过，无控制台错误');
+console.log('SMOKE OK：二层六场景 + 队头阻塞对照 + 路由（最长前缀/删除回退/同长优先/缺邻居/TTL/删树叶） + 拔线 + IndexedDB 恢复全部通过，无控制台错误');
 await page.context().browser().close();

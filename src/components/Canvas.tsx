@@ -10,6 +10,8 @@ import {
   packetProgress,
   Point,
   PORT_R,
+  ROUTER_H,
+  ROUTER_W,
   SW_H,
   SW_W,
 } from './geometry';
@@ -35,6 +37,7 @@ export function Canvas() {
     moveDevice,
     addHostAt,
     addSwitchAt,
+    addRouterAt,
     clickPort,
     cancelLinkStart,
     removeDeviceById,
@@ -54,6 +57,7 @@ export function Canvas() {
     const p = toSvgPoint(e);
     if (tool === 'host') addHostAt(p.x - HOST_W / 2, p.y - HOST_H / 2);
     else if (tool === 'switch') addSwitchAt(p.x - SW_W / 2, p.y - SW_H / 2);
+    else if (tool === 'router') addRouterAt(p.x - ROUTER_W / 2, p.y - ROUTER_H / 2);
     else {
       setSelection(null);
       cancelLinkStart();
@@ -185,8 +189,8 @@ export function Canvas() {
       {/* 设备 */}
       {project.devices.map((d) => {
         const selected = selection?.type === 'device' && selection.id === d.id;
-        const w = d.kind === 'host' ? HOST_W : SW_W;
-        const h = d.kind === 'host' ? HOST_H : SW_H;
+        const w = d.kind === 'host' ? HOST_W : d.kind === 'switch' ? SW_W : ROUTER_W;
+        const h = d.kind === 'host' ? HOST_H : d.kind === 'switch' ? SW_H : ROUTER_H;
         return (
           <g
             key={d.id}
@@ -197,10 +201,11 @@ export function Canvas() {
             <text x={d.x + w / 2} y={d.y + 20} className="device-name">
               {d.name}
             </text>
-            {d.kind === 'host' ? (
+            {d.kind === 'host' && (
               <>
-                <text x={d.x + w / 2} y={d.y + 38} className="device-sub">主机</text>
-                <text x={d.x + w / 2} y={d.y + 52} className="device-mac">{d.mac}</text>
+                <text x={d.x + w / 2} y={d.y + 36} className="device-sub">主机</text>
+                <text x={d.x + w / 2} y={d.y + 48} className="device-mac">{d.mac}</text>
+                {d.ip && <text x={d.x + w / 2} y={d.y + 60} className="device-ip">{d.ip}/{d.prefixLen}</text>}
                 <circle
                   cx={d.x + w}
                   cy={d.y + h / 2}
@@ -209,7 +214,8 @@ export function Canvas() {
                   onPointerDown={(e) => onPortClick(e, d.id, 0)}
                 />
               </>
-            ) : (
+            )}
+            {d.kind === 'switch' && (
               <>
                 <text x={d.x + w / 2} y={d.y + 36} className="device-sub">
                   交换机 · {d.queueModel === 'shared' ? '共享FIFO' : '每出口FIFO'}
@@ -235,6 +241,39 @@ export function Canvas() {
                       />
                       <text x={pp.x} y={pp.y + 20} className="port-no">
                         {port}
+                      </text>
+                    </g>
+                  );
+                })}
+              </>
+            )}
+            {d.kind === 'router' && (
+              <>
+                <text x={d.x + w / 2} y={d.y + 36} className="device-sub">
+                  路由器 · 路由 {d.routes.length} 条 · 邻居 {d.neighbors.length} 条
+                </text>
+                <text x={d.x + w / 2} y={d.y + 50} className="device-sub">
+                  缓冲 {project.routerRuntime[d.id]?.bufferUsed ?? 0}/{d.bufferCapacity}
+                </text>
+                {Array.from({ length: d.portCount }, (_, port) => {
+                  const pp = getPortPos(d, port);
+                  const link = project.links.find(
+                    (l) =>
+                      (l.a.deviceId === d.id && l.a.port === port) ||
+                      (l.b.deviceId === d.id && l.b.port === port),
+                  );
+                  const itf = d.interfaces.find((i) => i.port === port);
+                  return (
+                    <g key={port}>
+                      <circle
+                        cx={pp.x}
+                        cy={pp.y}
+                        r={PORT_R}
+                        className={`port ${link ? '' : 'port-free'} ${linkStart?.deviceId === d.id && linkStart.port === port ? 'port-active' : ''}`}
+                        onPointerDown={(e) => onPortClick(e, d.id, port)}
+                      />
+                      <text x={pp.x} y={pp.y + 20} className="port-no">
+                        {port}{itf && itf.ip !== '0.0.0.0' ? ` ${itf.ip}` : ''}
                       </text>
                     </g>
                   );

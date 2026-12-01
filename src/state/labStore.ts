@@ -3,28 +3,45 @@ import { Engine } from '../sim/engine';
 import {
   addDevice,
   addLink,
+  addRoute,
   createProject,
   engineOf,
   makeHost,
   makeLink,
+  makeRouter,
   makeSwitch,
   removeDevice,
   removeLink,
+  removeNeighbor,
+  removeRoute,
   resizeSwitchPorts,
   resetSimulation,
+  setNeighbor,
   uid,
 } from '../sim/project';
 import { SCENARIOS } from '../sim/presets';
 import {
   DeviceConfig,
   Frame,
+  HostConfig,
   LinkConfig,
   MacAddress,
+  NeighborEntry,
   Project,
   QueueModel,
+  RouteEntry,
+  RouterConfig,
   SwitchConfig,
 } from '../sim/types';
-import { macFromIndex, normalizeMac, validateLinkParams, validateTopology } from '../sim/validation';
+import { validateRouteInput } from '../sim/routing';
+import {
+  macFromIndex,
+  normalizeMac,
+  routerIfMac,
+  validateHostIp,
+  validateLinkParams,
+  validateTopology,
+} from '../sim/validation';
 import {
   clearAutosave,
   deleteProject as dbDelete,
@@ -37,7 +54,7 @@ import {
   saveProject as dbSave,
 } from '../db/projectStore';
 
-export type Tool = 'select' | 'host' | 'switch' | 'link' | 'delete';
+export type Tool = 'select' | 'host' | 'switch' | 'router' | 'link' | 'delete';
 
 export type Selection =
   | { type: 'device'; id: string }
@@ -58,6 +75,7 @@ interface LabState {
   trackedFrameNo: number | null;
   hostSeq: number;
   switchSeq: number;
+  routerSeq: number;
 
   setTool: (t: Tool) => void;
   setSelection: (s: Selection) => void;
@@ -68,6 +86,7 @@ interface LabState {
   newProject: () => void;
   addHostAt: (x: number, y: number) => void;
   addSwitchAt: (x: number, y: number) => void;
+  addRouterAt: (x: number, y: number) => void;
   moveDevice: (id: string, x: number, y: number) => void;
   deleteSelection: () => void;
   removeDeviceById: (id: string) => void;
@@ -77,13 +96,27 @@ interface LabState {
   cancelLinkStart: () => void;
   toggleLinkConnected: (id: string) => void;
   updateLink: (id: string, patch: Partial<Pick<LinkConfig, 'rateBytesPerMs' | 'propagationMs'>>) => void;
-  updateHost: (id: string, patch: { name?: string; mac?: string }) => void;
+  updateHost: (
+    id: string,
+    patch: { name?: string; mac?: string; ip?: string; prefixLen?: number; gatewayIp?: string },
+  ) => void;
   updateSwitch: (
     id: string,
     patch: Partial<Pick<SwitchConfig, 'name' | 'portCount' | 'bufferCapacity' | 'agingMs' | 'queueModel'>>,
   ) => void;
+  updateRouter: (
+    id: string,
+    patch: Partial<Pick<RouterConfig, 'name' | 'bufferCapacity'>>,
+  ) => void;
+  updateRouterInterface: (id: string, port: number, patch: { ip?: string; prefixLen?: number; mac?: string }) => void;
+
+  addRouteEntry: (routerId: string, input: { network: string; prefixLen: number; egressPort: number; nextHop: string; adminDistance: number }) => void;
+  removeRouteEntry: (routerId: string, routeId: string) => void;
+  setNeighborEntry: (ownerId: string, entry: NeighborEntry) => void;
+  removeNeighborEntry: (ownerId: string, port: number, ip: string) => void;
 
   sendFrame: (hostId: string, dst: string, payloadBytes: number, budget: number) => Frame | null;
+  sendProbe: (hostId: string, dstIp: string, payloadBytes: number, ttl: number, budget: number) => Frame | null;
   step: () => number;
   runUntil: (target: number) => void;
   runIdle: () => void;
@@ -103,6 +136,20 @@ interface LabState {
 const DEFAULT_RATE = 10;
 const DEFAULT_PROP = 1;
 
+function deviceById(project: Project, id: string): DeviceConfig | undefined {
+  return project.devices.find((d) => d.id === id);
+}
+
+function routerById(project: Project, id: string): RouterConfig | undefined {
+  const d = deviceById(project, id);
+  return d && d.kind === 'router' ? d : undefined;
+}
+
+function hostById(project: Project, id: string): HostConfig | undefined {
+  const d = deviceById(project, id);
+  return d && d.kind === 'host' ? d : undefined;
+}
+
 export const useLab = create<LabState>((set, get) => {
   /** 变更后触发 React 更新（引擎原地修改工程，这里换 project 引用） */
   const bump = (patch?: Partial<LabState>) => set({ project: { ...get().project }, ...patch });
@@ -121,6 +168,7 @@ export const useLab = create<LabState>((set, get) => {
     trackedFrameNo: null,
     hostSeq: 4,
     switchSeq: 2,
+    routerSeq: 2,
 
     setTool: (t) => set({ tool: t, linkStart: null }),
     setSelection: (s) => set({ selection: s }),
@@ -139,6 +187,7 @@ export const useLab = create<LabState>((set, get) => {
         notice: `已载入场景：${def.title}`,
         hostSeq: 4,
         switchSeq: 2,
+        routerSeq: 2,
       });
     },
 
@@ -152,6 +201,7 @@ export const useLab = create<LabState>((set, get) => {
         notice: '已新建空白工程',
         hostSeq: 1,
         switchSeq: 1,
+        routerSeq: 1,
       }),
 
     addHostAt: (x, y) => {
@@ -166,6 +216,15 @@ export const useLab = create<LabState>((set, get) => {
       const s = makeSwitch(`SW${n}`, x, y);
       addDevice(get().project, s);
       bump({ switchSeq: n + 1, selection: { type: 'device', id: s.id }, tool: 'select' });
+    },
+
+    addRouterAt: (x, y) => {
+      const n = get().routerSeq;
+      const r = makeRouter(`R${n}`, x, y);
+      // 为新路由器分配与其他接口不冲突的二层地址
+      r.interfaces.forEach((itf) => (itf.mac = routerIfMac(n, itf.port)));
+      addDevice(get().project, r);
+      bump({ routerSeq: n + 1, selection: { type: 'device', id: r.id }, tool: 'select' });
     },
 
     moveDevice: (id, x, y) => {
@@ -244,7 +303,7 @@ export const useLab = create<LabState>((set, get) => {
     },
 
     updateHost: (id, patch) => {
-      const d = get().project.devices.find((v): v is Extract<DeviceConfig, { kind: 'host' }> => v.id === id && v.kind === 'host');
+      const d = hostById(get().project, id);
       if (!d) return;
       if (patch.name !== undefined) d.name = patch.name;
       if (patch.mac !== undefined) {
@@ -254,11 +313,16 @@ export const useLab = create<LabState>((set, get) => {
         if (dup) return set({ notice: 'MAC 地址与其他主机冲突' });
         d.mac = r.mac as MacAddress;
       }
+      if (patch.ip !== undefined) d.ip = patch.ip.trim() === '' ? undefined : patch.ip.trim();
+      if (patch.prefixLen !== undefined) d.prefixLen = patch.prefixLen;
+      if (patch.gatewayIp !== undefined) d.gatewayIp = patch.gatewayIp.trim() === '' ? undefined : patch.gatewayIp.trim();
+      const err = validateHostIp(d);
+      if (err) return set({ notice: err });
       bump();
     },
 
     updateSwitch: (id, patch) => {
-      const d = get().project.devices.find((v): v is Extract<DeviceConfig, { kind: 'switch' }> => v.id === id && v.kind === 'switch');
+      const d = get().project.devices.find((v): v is SwitchConfig => v.id === id && v.kind === 'switch');
       if (!d) return;
       if (patch.name !== undefined) d.name = patch.name;
       if (patch.queueModel !== undefined) d.queueModel = patch.queueModel as QueueModel;
@@ -285,6 +349,67 @@ export const useLab = create<LabState>((set, get) => {
       bump();
     },
 
+    updateRouter: (id, patch) => {
+      const d = routerById(get().project, id);
+      if (!d) return;
+      if (patch.name !== undefined) d.name = patch.name;
+      if (patch.bufferCapacity !== undefined) {
+        if (!Number.isInteger(patch.bufferCapacity) || patch.bufferCapacity <= 0)
+          return set({ notice: '缓冲容量必须为正整数' });
+        d.bufferCapacity = patch.bufferCapacity;
+      }
+      bump();
+    },
+
+    updateRouterInterface: (id, port, patch) => {
+      const d = routerById(get().project, id);
+      if (!d) return;
+      const itf = d.interfaces.find((i) => i.port === port);
+      if (!itf) return;
+      if (patch.ip !== undefined) itf.ip = patch.ip.trim();
+      if (patch.prefixLen !== undefined) itf.prefixLen = patch.prefixLen;
+      if (patch.mac !== undefined) {
+        const r = normalizeMac(patch.mac);
+        if (!r.ok) return set({ notice: r.error });
+        itf.mac = r.mac;
+      }
+      const err = validateTopology(get().project.devices, get().project.links);
+      if (err) return set({ notice: err });
+      bump();
+    },
+
+    addRouteEntry: (routerId, input) => {
+      const d = routerById(get().project, routerId);
+      if (!d) return;
+      const checked = validateRouteInput(input, d.portCount);
+      if (!checked.ok) return set({ notice: checked.error });
+      addRoute(get().project, d, checked.value);
+      bump({ notice: '路由项已新增（仅后续到达该路由器的报文使用新表）' });
+    },
+
+    removeRouteEntry: (routerId, routeId) => {
+      const d = routerById(get().project, routerId);
+      if (!d) return;
+      if (removeRoute(d, routeId)) bump({ notice: '路由项已删除（已在链路上的帧保持原封装）' });
+    },
+
+    setNeighborEntry: (ownerId, entry) => {
+      const owner = deviceById(get().project, ownerId);
+      if (!owner) return;
+      if (owner.kind === 'switch') return;
+      if (owner.kind === 'host' && entry.port !== 0) return set({ notice: '主机只有端口 0' });
+      const mac = normalizeMac(entry.mac);
+      if (!mac.ok) return set({ notice: mac.error });
+      setNeighbor(owner, { ...entry, mac: mac.mac });
+      bump({ notice: `邻居映射 ${entry.ip} → ${mac.mac} 已保存` });
+    },
+
+    removeNeighborEntry: (ownerId, port, ip) => {
+      const owner = deviceById(get().project, ownerId);
+      if (!owner || owner.kind === 'switch') return;
+      if (removeNeighbor(owner, port, ip)) bump({ notice: '邻居映射已删除' });
+    },
+
     sendFrame: (hostId, dst, payloadBytes, budget) => {
       const r = eng().sendFrame(hostId, dst, payloadBytes, budget);
       if (!r.ok) {
@@ -292,6 +417,16 @@ export const useLab = create<LabState>((set, get) => {
         return null;
       }
       bump({ notice: `帧 #${r.frame.frameNo} 已进入发送网卡`, trackedFrameNo: r.frame.frameNo });
+      return r.frame;
+    },
+
+    sendProbe: (hostId, dstIp, payloadBytes, ttl, budget) => {
+      const r = eng().sendIpv4Probe(hostId, dstIp, payloadBytes, ttl, budget);
+      if (!r.ok) {
+        set({ notice: r.error });
+        return null;
+      }
+      bump({ notice: `IPv4 探测帧 #${r.frame.frameNo} 已发出`, trackedFrameNo: r.frame.frameNo });
       return r.frame;
     },
 
@@ -313,7 +448,6 @@ export const useLab = create<LabState>((set, get) => {
       bump();
     },
 
-    /** 跑到帧活动静止：不把未来的学习项老化时刻快进掉 */
     runIdle: () => {
       eng().runUntilIdle();
       bump();
@@ -342,7 +476,7 @@ export const useLab = create<LabState>((set, get) => {
     loadSaved: async (id) => {
       const data = await dbLoad(id);
       if (!data) return set({ notice: '未找到该工程存档' });
-      set({ project: data, selection: null, linkStart: null, running: false, notice: '工程已恢复（含队列、学习表、时钟与事件序号）' });
+      set({ project: data, selection: null, linkStart: null, running: false, notice: '工程已恢复（含队列、学习表、时钟、路由与事件序号）' });
     },
 
     deleteSaved: async (id) => {
@@ -390,3 +524,5 @@ export function suggestMac(used: MacAddress[]): MacAddress {
   while (set.has(macFromIndex(i))) i++;
   return macFromIndex(i);
 }
+
+export type { RouteEntry };

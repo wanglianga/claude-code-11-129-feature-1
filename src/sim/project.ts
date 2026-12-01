@@ -4,11 +4,17 @@ import {
   HostConfig,
   HostRuntime,
   LinkConfig,
+  NeighborEntry,
   Project,
+  RouteEntry,
+  RouterConfig,
+  RouterInterface,
+  RouterRuntime,
   SwitchConfig,
   SwitchRuntime,
 } from './types';
-import { macFromIndex } from './validation';
+import { macFromIndex, routerIfMac } from './validation';
+import { parseIpv4 } from './ip';
 
 let seq = 1;
 export function uid(prefix: string): string {
@@ -26,6 +32,14 @@ export function createSwitchRuntime(sw: SwitchConfig): SwitchRuntime {
   };
 }
 
+export function createRouterRuntime(rt: RouterConfig): RouterRuntime {
+  return {
+    portQueues: Array.from({ length: rt.portCount }, () => []),
+    bufferUsed: 0,
+    transmitting: Array.from({ length: rt.portCount }, () => null),
+  };
+}
+
 export function createHostRuntime(): HostRuntime {
   return { received: [], linkBusyUntil: 0 };
 }
@@ -39,8 +53,10 @@ export function createProject(name = '未命名工程'): Project {
     nextFrameNo: 1,
     nextEventSeq: 1,
     nextCopyId: 1,
+    nextRouteSeq: 1,
     now: 0,
     switchRuntime: {},
+    routerRuntime: {},
     hostRuntime: {},
     inFlight: [],
     logs: [],
@@ -55,7 +71,15 @@ export function cloneProject(p: Project): Project {
 }
 
 export function makeHost(name: string, x: number, y: number, macIndex: number): HostConfig {
-  return { kind: 'host', id: uid('h'), name, mac: macFromIndex(macIndex), x, y };
+  return {
+    kind: 'host',
+    id: uid('h'),
+    name,
+    mac: macFromIndex(macIndex),
+    x,
+    y,
+    neighbors: [],
+  };
 }
 
 export function makeSwitch(
@@ -77,9 +101,66 @@ export function makeSwitch(
   };
 }
 
+/** 创建一台教学路由器；默认 2 个接口，未配置 IPv4（由场景/用户填写） */
+export function makeRouter(
+  name: string,
+  x: number,
+  y: number,
+  opts: Partial<Pick<RouterConfig, 'portCount' | 'bufferCapacity'>> & {
+    interfaces?: RouterInterface[];
+    routes?: RouteEntry[];
+    neighbors?: NeighborEntry[];
+  } = {},
+): RouterConfig {
+  const portCount = opts.portCount ?? 2;
+  const index = seq;
+  const interfaces =
+    opts.interfaces ??
+    Array.from({ length: portCount }, (_, port) => ({
+      port,
+      ip: '0.0.0.0',
+      prefixLen: 24,
+      mac: routerIfMac(index, port),
+    }));
+  return {
+    kind: 'router',
+    id: uid('r'),
+    name,
+    x,
+    y,
+    portCount,
+    bufferCapacity: opts.bufferCapacity ?? 16,
+    interfaces,
+    routes: opts.routes ?? [],
+    neighbors: opts.neighbors ?? [],
+  };
+}
+
+/** 直接构造一条已编号的路由项（供场景工厂用，序号从工程分配器取） */
+export function makeRoute(
+  project: Project,
+  network: string,
+  prefixLen: number,
+  egressPort: number,
+  nextHop: string | null,
+  adminDistance = 1,
+): RouteEntry {
+  const route: RouteEntry = {
+    id: uid('rt'),
+    seq: project.nextRouteSeq++,
+    network,
+    prefixLen,
+    egressPort,
+    nextHop,
+    adminDistance,
+  };
+  return route;
+}
+
 export function addDevice(project: Project, device: DeviceConfig): void {
   project.devices.push(device);
   if (device.kind === 'switch') project.switchRuntime[device.id] = createSwitchRuntime(device);
+  else if (device.kind === 'router') project.routerRuntime[device.id] = createRouterRuntime(device);
   else project.hostRuntime[device.id] = createHostRuntime();
 }
 
@@ -89,6 +170,7 @@ export function removeDevice(project: Project, deviceId: string): void {
   );
   project.devices = project.devices.filter((d) => d.id !== deviceId);
   delete project.switchRuntime[deviceId];
+  delete project.routerRuntime[deviceId];
   delete project.hostRuntime[deviceId];
 }
 
@@ -129,20 +211,71 @@ export function resizeSwitchPorts(project: Project, sw: SwitchConfig, portCount:
   rt.transmitting.length = portCount;
 }
 
-/** 清空所有模拟运行态，保留拓扑与链路/学习参数 */
+/** 清空所有模拟运行态，保留拓扑与链路/学习/路由参数 */
 export function resetSimulation(project: Project): void {
   project.now = 0;
   project.nextFrameNo = 1;
   project.nextEventSeq = 1;
   project.nextCopyId = 1;
+  project.nextRouteSeq = 1;
   project.inFlight = [];
   project.logs = [];
   project.hops = [];
   project.sentFrames = [];
   for (const d of project.devices) {
     if (d.kind === 'switch') project.switchRuntime[d.id] = createSwitchRuntime(d);
+    else if (d.kind === 'router') project.routerRuntime[d.id] = createRouterRuntime(d);
     else project.hostRuntime[d.id] = createHostRuntime();
   }
+}
+
+// ---------------- 路由表与邻居映射维护 ----------------
+
+/** 新增路由项：校验通过后追加并分配唯一序号 */
+export function addRoute(
+  project: Project,
+  router: RouterConfig,
+  value: Omit<RouteEntry, 'id' | 'seq'>,
+): RouteEntry {
+  const route: RouteEntry = { id: uid('rt'), seq: project.nextRouteSeq++, ...value };
+  router.routes.push(route);
+  return route;
+}
+
+export function removeRoute(router: RouterConfig, routeId: string): boolean {
+  const before = router.routes.length;
+  router.routes = router.routes.filter((r) => r.id !== routeId);
+  return router.routes.length !== before;
+}
+
+/** 设置某出口上“下一跳 IP → 二层地址”的静态邻居映射（同出口同 IP 覆盖） */
+export function setNeighbor(
+  router: RouterConfig | HostConfig,
+  entry: NeighborEntry,
+): void {
+  if (!router.neighbors) router.neighbors = [];
+  const ipNum = parseIpv4(entry.ip);
+  if (ipNum === null) return;
+  const normIp = entry.ip.trim();
+  const existing = router.neighbors.find(
+    (n) => n.port === entry.port && parseIpv4(n.ip) === ipNum,
+  );
+  if (existing) existing.mac = entry.mac;
+  else router.neighbors.push({ port: entry.port, ip: normIp, mac: entry.mac });
+}
+
+export function removeNeighbor(
+  router: RouterConfig | HostConfig,
+  port: number,
+  ip: string,
+): boolean {
+  if (!router.neighbors) return false;
+  const ipNum = parseIpv4(ip);
+  const before = router.neighbors.length;
+  router.neighbors = router.neighbors.filter(
+    (n) => !(n.port === port && (ipNum === null || parseIpv4(n.ip) === ipNum)),
+  );
+  return router.neighbors.length !== before;
 }
 
 export function engineOf(project: Project): Engine {
